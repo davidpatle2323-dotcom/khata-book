@@ -1,0 +1,221 @@
+// Prisma Schema for Digital Khata Book (PostgreSQL)
+// Strict rules:
+// 1. ALL monetary amounts use @db.Decimal(14, 2) — NEVER Float.
+// 2. ALL financial deletions are soft-deletes (isDeleted = true).
+// 3. Composite FK (partyId, businessId) prevents cross-tenant links at the DB level.
+// 4. All relations to financial/audit records use onDelete: Restrict.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+enum UserRole {
+  OWNER
+  STAFF
+}
+
+enum Language {
+  EN
+  HI
+}
+
+enum MemberRole {
+  OWNER
+  MANAGER
+  VIEWER
+}
+
+enum PartyType {
+  CUSTOMER
+  SUPPLIER
+}
+
+enum TransactionType {
+  GAVE // Debit / Udhar (shopkeeper gave money or credit goods -> You'll Get increases)
+  GOT  // Credit / Jama (shopkeeper received payment -> You'll Get decreases)
+}
+
+enum PaymentMode {
+  CASH
+  UPI
+  BANK
+  OTHER
+}
+
+enum AuditEntityType {
+  BUSINESS
+  BUSINESS_MEMBER
+  PARTY
+  TRANSACTION
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  RESTORE
+  ARCHIVE
+}
+
+// =============================================================================
+// MODELS
+// =============================================================================
+
+model User {
+  id                String           @id @default(uuid()) @db.Uuid
+  name              String           @db.VarChar(120)
+  email             String?          @unique @db.VarChar(255)
+  phone             String?          @unique @db.VarChar(20)
+  passwordHash      String           @map("password_hash") @db.VarChar(255)
+  role              UserRole         @default(OWNER)
+  preferredLanguage Language         @default(EN) @map("preferred_language")
+  isActive          Boolean          @default(true) @map("is_active")
+  lastLoginAt       DateTime?        @map("last_login_at") @db.Timestamptz(3)
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // Relations
+  ownedBusinesses     Business[]       @relation("BusinessOwner")
+  memberships         BusinessMember[]
+  createdTransactions Transaction[]    @relation("TransactionCreator")
+  updatedTransactions Transaction[]    @relation("TransactionUpdater")
+  deletedTransactions Transaction[]    @relation("TransactionDeleter")
+  auditLogs           AuditLog[]       @relation("AuditActor")
+
+  @@index([isActive])
+  @@map("users")
+}
+
+model Business {
+  id         String   @id @default(uuid()) @db.Uuid
+  ownerId    String   @map("owner_id") @db.Uuid
+  name       String   @db.VarChar(160)
+  phone      String   @db.VarChar(20)
+  gstin      String?  @db.VarChar(15)
+  upiId      String?  @map("upi_id") @db.VarChar(100)
+  currency   String   @default("INR") @db.VarChar(3)
+  address    String?  @db.VarChar(500)
+  isArchived Boolean  @default(false) @map("is_archived")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // Relations
+  owner        User             @relation("BusinessOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  members      BusinessMember[]
+  parties      Party[]
+  transactions Transaction[]
+  auditLogs    AuditLog[]
+
+  @@index([ownerId, isArchived])
+  @@map("businesses")
+}
+
+model BusinessMember {
+  id         String     @id @default(uuid()) @db.Uuid
+  businessId String     @map("business_id") @db.Uuid
+  userId     String     @map("user_id") @db.Uuid
+  role       MemberRole @default(MANAGER)
+  isActive   Boolean    @default(true) @map("is_active")
+  createdAt  DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // Relations
+  business Business @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([businessId, userId])
+  @@index([userId, isActive])
+  @@map("business_members")
+}
+
+model Party {
+  id         String    @id @default(uuid()) @db.Uuid
+  businessId String    @map("business_id") @db.Uuid
+  name       String    @db.VarChar(160)
+  phone      String?   @db.VarChar(20)
+  type       PartyType @default(CUSTOMER)
+  notes      String?   @db.VarChar(500)
+  isArchived Boolean   @default(false) @map("is_archived")
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // Relations
+  business     Business      @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  transactions Transaction[]
+
+  // Composite unique enables DB-level tenant isolation from Transaction
+  @@unique([id, businessId])
+  @@unique([businessId, phone])
+  @@index([businessId, isArchived, type])
+  @@index([businessId, name])
+  @@map("parties")
+}
+
+model Transaction {
+  id              String          @id @default(uuid()) @db.Uuid
+  businessId      String          @map("business_id") @db.Uuid
+  partyId         String          @map("party_id") @db.Uuid
+  type            TransactionType
+  amount          Decimal         @db.Decimal(14, 2)
+  paymentMode     PaymentMode     @default(CASH) @map("payment_mode")
+  note            String?         @db.VarChar(500)
+  billNumber      String?         @map("bill_number") @db.VarChar(60)
+  receiptUrl      String?         @map("receipt_url") @db.VarChar(1024)
+  transactionDate DateTime        @default(now()) @map("transaction_date") @db.Timestamptz(3)
+  isDeleted       Boolean         @default(false) @map("is_deleted")
+  deletedAt       DateTime?       @map("deleted_at") @db.Timestamptz(3)
+  createdBy       String          @map("created_by") @db.Uuid
+  updatedBy       String?         @map("updated_by") @db.Uuid
+  deletedBy       String?         @map("deleted_by") @db.Uuid
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  // Relations
+  business Business @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  party    Party    @relation(fields: [partyId, businessId], references: [id, businessId], onDelete: Restrict)
+  creator  User     @relation("TransactionCreator", fields: [createdBy], references: [id], onDelete: Restrict)
+  updater  User?    @relation("TransactionUpdater", fields: [updatedBy], references: [id], onDelete: Restrict)
+  deleter  User?    @relation("TransactionDeleter", fields: [deletedBy], references: [id], onDelete: Restrict)
+
+  @@index([businessId, isDeleted, transactionDate(sort: Desc)])
+  @@index([businessId, partyId, isDeleted, transactionDate(sort: Desc)])
+  @@index([businessId, partyId, isDeleted, type])
+  @@index([businessId, isDeleted, paymentMode, transactionDate(sort: Desc)])
+  @@index([partyId])
+  @@index([transactionDate])
+  @@index([isDeleted])
+  @@map("transactions")
+}
+
+model AuditLog {
+  id          String          @id @default(uuid()) @db.Uuid
+  businessId  String          @map("business_id") @db.Uuid
+  entityType  AuditEntityType @map("entity_type")
+  entityId    String          @map("entity_id") @db.Uuid
+  action      AuditAction
+  oldValue    Json?           @map("old_value")
+  newValue    Json?           @map("new_value")
+  ipAddress   String?         @map("ip_address") @db.VarChar(64)
+  userAgent   String?         @map("user_agent") @db.VarChar(512)
+  performedBy String          @map("performed_by") @db.Uuid
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  // Relations (append-only: intentionally no updatedAt)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  actor    User     @relation("AuditActor", fields: [performedBy], references: [id], onDelete: Restrict)
+
+  @@index([businessId, createdAt(sort: Desc)])
+  @@index([businessId, entityType, entityId])
+  @@index([performedBy])
+  @@map("audit_logs")
+}
